@@ -7,8 +7,6 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from langchain.agents import create_agent
-from langchain.tools import tool
 from langchain_groq import ChatGroq
 
 load_dotenv()
@@ -40,12 +38,8 @@ def is_within_24_hours(date_str: str) -> bool:
 def normalize_title(title: str) -> str:
     return re.sub(r"[^a-z0-9\s]", "", title.lower()).strip()
 
-@tool
-def web_search(query: str) -> str:
-    """Search Google News for deduplicated stories published within the last 24 hours.
-    Pass ONLY a short topic or category keyword (e.g., 'technology', 'artificial intelligence', 'world').
-    Do NOT include 'site:', '24 hours', or date operators.
-    """
+def fetch_recent_news(query: str) -> str:
+    """Fetch deduplicated Google News stories published within the last 24 hours."""
     clean_query = re.sub(r"site:\S+", "", query).strip() or "technology"
     endpoint = "https://serpapi.com" + "/search.json"
 
@@ -60,8 +54,7 @@ def web_search(query: str) -> str:
         },
         timeout=15,
     )
-    if not response.ok:
-        return f"SEARCH_API_ERROR: {response.status_code}"
+    response.raise_for_status()
 
     articles = response.json().get("news_results", [])
     seen_titles = set()
@@ -90,27 +83,10 @@ def web_search(query: str) -> str:
             f"  URL: {link}"
         )
 
-    if not verified_recent:
-        return "NO_RECENT_NEWS_FOUND"
-
     return "\n\n".join(verified_recent)
 
 llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0)
-
-agent = create_agent(
-    model=llm,
-    tools=[web_search],
-    response_format=NewsDigest,
-    system_prompt=(
-        "You are a strict, fact-checking news editor. "
-        "Always call `web_search` with the requested category keyword. "
-        "Rules:\n"
-        "1. Include ONLY facts explicitly stated in `web_search`. Never extrapolate or invent.\n"
-        "2. Exclude stock-picking clickbait and promotional templates.\n"
-        "3. If two articles cover the exact same event, merge them into ONE entry using the primary source.\n"
-        "4. Preserve exact URLs and timestamps from `web_search`."
-    ),
-)
+structured_llm = llm.with_structured_output(NewsDigest)
 
 # --- Routes ---
 os.makedirs("static", exist_ok=True)
@@ -127,19 +103,21 @@ def health_check():
 @app.get("/api/news", response_model=NewsDigest)
 def get_news(category: str = Query(default="technology", min_length=2, max_length=50)):
     try:
-        result = agent.invoke(
-            {
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": f"Provide verified news from the {category} category.",
-                    }
-                ]
-            }
-        )
-        structured = result.get("structured_response")
-        if not structured:
+        raw_news = fetch_recent_news(category)
+        if not raw_news:
             return NewsDigest(category=category, articles=[])
-        return structured
+
+        prompt = (
+            f"You are a strict, fact-checking news editor filtering news for the category: '{category}'.\n"
+            "Rules:\n"
+            "1. Include ONLY facts explicitly stated below. Never extrapolate or invent.\n"
+            "2. Exclude stock-picking clickbait, promotional templates, and unrelated press releases.\n"
+            "3. If two articles cover the exact same event, merge them into ONE entry using the primary source.\n"
+            "4. Preserve exact URLs and timestamps.\n\n"
+            f"Raw Search Results:\n{raw_news}"
+        )
+        digest = structured_llm.invoke(prompt)
+        digest.category = category
+        return digest
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
