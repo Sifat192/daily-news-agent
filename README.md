@@ -2,7 +2,7 @@
 
 An agentic AI news aggregator that fetches, deduplicates, and verifies news stories published within the **last 24 hours**, served through a FastAPI backend and a clean dark-mode web interface.
 
-**Live Demo:** [daily-news-agent-voej.onrender.com](https://onrender.com)
+**Live Demo:** [daily-news-agent-voej.onrender.com](https://daily-news-agent-voej.onrender.com/)
 
 ---
 
