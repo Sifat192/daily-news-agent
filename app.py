@@ -15,17 +15,22 @@ SERPAPI_API_KEY = os.environ.get("SERPAPI_API_KEY")
 
 app = FastAPI(title="Daily News Agent")
 
-# --- Structured Output Schema ---
+# --- Output Schema ---
 class NewsItem(BaseModel):
-    headline: str = Field(description="Clear, factual headline from the search results")
-    source: str = Field(description="Publisher name, e.g., Reuters, TechCrunch")
-    published: str = Field(description="Relative timestamp, e.g., 3 hours ago")
-    summary: str = Field(description="1-2 sentence factual summary strictly matching the snippet")
-    url: str = Field(description="Exact article URL from search results")
+    headline: str
+    source: str
+    published: str
+    summary: str
+    url: str
 
 class NewsDigest(BaseModel):
     category: str
     articles: List[NewsItem]
+
+class FilteredIndices(BaseModel):
+    keep_indices: List[int] = Field(
+        description="List of 0-based integer indices of articles to keep"
+    )
 
 # --- 24-Hour Verification & Deduplication ---
 def is_within_24_hours(date_str: str) -> bool:
@@ -38,7 +43,7 @@ def is_within_24_hours(date_str: str) -> bool:
 def normalize_title(title: str) -> str:
     return re.sub(r"[^a-z0-9\s]", "", title.lower()).strip()
 
-def fetch_recent_news(query: str) -> str:
+def fetch_recent_news(query: str) -> List[NewsItem]:
     """Fetch deduplicated Google News stories published within the last 24 hours."""
     clean_query = re.sub(r"site:\S+", "", query).strip() or "technology"
     endpoint = "https://serpapi.com" + "/search.json"
@@ -58,7 +63,7 @@ def fetch_recent_news(query: str) -> str:
 
     articles = response.json().get("news_results", [])
     seen_titles = set()
-    verified_recent = []
+    verified_recent: List[NewsItem] = []
 
     for item in articles:
         published = item.get("date", "")
@@ -71,22 +76,20 @@ def fetch_recent_news(query: str) -> str:
             continue
         seen_titles.add(norm)
 
-        source = item.get("source", "Unknown source").strip()
-        snippet = item.get("snippet", "").strip()
-        link = item.get("link", "").strip()
-
         verified_recent.append(
-            f"- Title: {title}\n"
-            f"  Source: {source}\n"
-            f"  Published: {published}\n"
-            f"  Summary: {snippet}\n"
-            f"  URL: {link}"
+            NewsItem(
+                headline=title,
+                source=item.get("source", "Unknown source").strip(),
+                published=published.strip(),
+                summary=item.get("snippet", "No summary available.").strip(),
+                url=item.get("link", "").strip(),
+            )
         )
 
-    return "\n\n".join(verified_recent)
+    return verified_recent
 
 llm = ChatGroq(model="openai/gpt-oss-20b", temperature=0)
-structured_llm = llm.with_structured_output(NewsDigest)
+filter_llm = llm.with_structured_output(FilteredIndices, method="json_mode")
 
 # --- Routes ---
 os.makedirs("static", exist_ok=True)
@@ -103,21 +106,32 @@ def health_check():
 @app.get("/api/news", response_model=NewsDigest)
 def get_news(category: str = Query(default="technology", min_length=2, max_length=50)):
     try:
-        raw_news = fetch_recent_news(category)
-        if not raw_news:
+        candidates = fetch_recent_news(category)
+        if not candidates:
             return NewsDigest(category=category, articles=[])
 
-        prompt = (
-            f"You are a strict, fact-checking news editor filtering news for the category: '{category}'.\n"
-            "Rules:\n"
-            "1. Include ONLY facts explicitly stated below. Never extrapolate or invent.\n"
-            "2. Exclude stock-picking clickbait, promotional templates, and unrelated press releases.\n"
-            "3. If two articles cover the exact same event, merge them into ONE entry using the primary source.\n"
-            "4. Preserve exact URLs and timestamps.\n\n"
-            f"Raw Search Results:\n{raw_news}"
+        numbered_list = "\n".join(
+            f"[{idx}] {art.headline} ({art.source}, {art.published}) - {art.summary}"
+            for idx, art in enumerate(candidates)
         )
-        digest = structured_llm.invoke(prompt)
-        digest.category = category
-        return digest
+
+        prompt = (
+            f"You are a strict news editor filtering stories for the category: '{category}'.\n"
+            "Return a JSON object with a single key `keep_indices` containing the 0-based integer indices of valid stories.\n"
+            "Rules:\n"
+            "1. Keep ONLY stories genuinely relevant to the requested category.\n"
+            "2. Exclude stock-picking clickbait, promotional templates, and unrelated press releases.\n"
+            "3. If two articles cover the exact same event, keep ONLY the primary/wire source (e.g., Reuters over secondary blogs).\n\n"
+            f"Candidate Articles:\n{numbered_list}"
+        )
+
+        selection = filter_llm.invoke(prompt)
+        filtered_articles = [
+            candidates[i]
+            for i in selection.keep_indices
+            if 0 <= i < len(candidates)
+        ]
+
+        return NewsDigest(category=category, articles=filtered_articles)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
